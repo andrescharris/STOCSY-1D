@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "STOCSY 1D"
+authors:
+  - family-names: "Charris-Molina"
+    given-names: "Andres"
+version: 1.0.0
+date-released: 2026-12-11
+license: MIT
+repository-code: "https://github.com/andrescharris/STOCSY-1D"
