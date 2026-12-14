@@ -8,7 +8,7 @@ import matplotlib
 from matplotlib.collections import LineCollection
 from matplotlib.widgets import SpanSelector
 import matplotlib.pyplot as plt
-from PyQt6.QtGui import QPainter, QIcon, QImage, QRegion, QPdfWriter, QPageSize
+from PyQt6.QtGui import QPainter, QIcon, QImage, QRegion, QPdfWriter, QPageSize, QDesktopServices
 
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget,
@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (
     QGroupBox, QToolButton, QDialog, QFormLayout, QDoubleSpinBox,
     QDialogButtonBox,
 )
-from PyQt6.QtCore import Qt, QPoint, QSizeF, QMarginsF
+from PyQt6.QtCore import Qt, QPoint, QSizeF, QMarginsF, QUrl
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT
@@ -46,6 +46,17 @@ def cov_corr_matrix(data, index_peaks, f2=None):
 DEFAULT_PEAK_THRESHOLD = 10    # % of the maximum of the sum spectrum, used if the box is empty
 STOCSY_CMAP = "jet"
 STOCSY_LINEWIDTH = 2
+DEFAULT_TRACE_COV = 5          # peak picking of the STOCSY trace: % of the trace maximum
+DEFAULT_TRACE_CORR = 0.5       # peak picking of the STOCSY trace: minimum correlation
+TRACE_PEAK_COLOR = (0, 0.63, 0)   # green circles
+
+# Public databases: the picked peaks are copied (ppm, one per line) and the search page opens
+PUBLIC_DATABASES = {
+    "HMDB": "https://hmdb.ca/spectra/nmr_one_d_search/new",
+    "GISSMO": "https://gissmo.bmrb.io/peak_search",
+    "COLMAR": "https://spin.ccic.osu.edu/index.php/query1d",
+    "BMRB": "https://bmrb.io/search/multiple_peak_search.php",
+}
 
 # -------- View settings --------
 ZOOM_STEP = 0.7            # zoom-in factor for the +/- buttons (zoom out uses 1/ZOOM_STEP)
@@ -390,8 +401,10 @@ class MainWindow(QMainWindow):
         layout3 = QVBoxLayout()
         frame3.setLayout(layout3)
 
+        row3_0 = QHBoxLayout()
         row3_1 = QHBoxLayout()
         row3_2 = QHBoxLayout()
+        layout3.addLayout(row3_0)
         layout3.addLayout(row3_1)
         layout3.addLayout(row3_2)
 
@@ -439,17 +452,42 @@ class MainWindow(QMainWindow):
         self.stocsy_button.clicked.connect(self.STOCSY_app)
         row2.addWidget(self.stocsy_button)
 
+        # Peak picking of the STOCSY trace (as the 1D STOCSY of COCOA-POD)
+        self.trace_cov = QLineEdit()
+        self.trace_cov.setPlaceholderText("Cov. thr (%)")
+        self.trace_cov.setMinimumWidth(70)
+        self.trace_cov.setToolTip("Peak picking of the STOCSY trace: height above this % of the\n"
+                                  f"trace maximum (0-100). Empty = {DEFAULT_TRACE_COV} %. Enter = peak picking.")
+        self.trace_cov.returnPressed.connect(self.peak_picking_trace)
+        row3_0.addWidget(self.trace_cov)
+        self.trace_corr = QLineEdit()
+        self.trace_corr.setPlaceholderText("Corr. thr (0-1)")
+        self.trace_corr.setMinimumWidth(80)
+        self.trace_corr.setToolTip("Peak picking of the STOCSY trace: correlation above this value.\n"
+                                   f"Empty = {DEFAULT_TRACE_CORR}. Enter = peak picking.")
+        self.trace_corr.returnPressed.connect(self.peak_picking_trace)
+        row3_0.addWidget(self.trace_corr)
+        self.trace_pick_button = QPushButton("Peak picking")
+        self.trace_pick_button.setToolTip("Peaks of the STOCSY trace (green circles),\n"
+                                          "to search them in a Public database")
+        self.trace_pick_button.clicked.connect(self.peak_picking_trace)
+        row3_0.addWidget(self.trace_pick_button)
+
         self.cosy = QPushButton("COSY")
         self.cosy.clicked.connect(self.cosy_nmr)
         row3_1.addWidget(self.cosy)
 
-        self.database = QPushButton("¹H NMR database")
+        self.database = QPushButton("NMRMultiDB")
+        self.database.setToolTip("Open NMRMultiDB (Save data first, then load the trace there)")
         self.database.clicked.connect(self.database_nmr)
         row3_1.addWidget(self.database)
 
         self.db_c = QComboBox()
         self.db_c.setPlaceholderText("Public database")
-        self.db_c.addItems(["HMDB", "GISSMO", "COLMAR", "BMRB"])
+        self.db_c.addItems(list(PUBLIC_DATABASES))
+        self.db_c.setToolTip("Copies the picked STOCSY peaks (ppm, one per line) and\n"
+                             "opens the peak search page: just paste them (Ctrl+V).")
+        self.db_c.activated.connect(self.open_public_database)
         row3_2.addWidget(self.db_c)
 
         # -------- Checkboxes --------
@@ -504,6 +542,8 @@ class MainWindow(QMainWindow):
         self.cov_matrix = self.corr_matrix = None
         self.corr_r = self.cov_r = self.driver_peak = None
         self.sum_line = self.lc = None
+        self.stocsy_y = None
+        self.reset_trace_peaks()
         self.peak_markers = []
         self.peaks_driver = []
         if hasattr(self, "combo"):
@@ -705,6 +745,8 @@ class MainWindow(QMainWindow):
         x = np.asarray(self.f2).ravel()
         c = self.corr_r
         y = self.cov_r / self.cov_r[driver_index]           # normalized cov (1 at the driver)
+        self.stocsy_y = y
+        self.reset_trace_peaks()                            # new driver: pick the trace again
 
         # Segments between points, coloured by correlation
         points = np.array([x, y]).T.reshape(-1, 1, 2)
@@ -746,6 +788,70 @@ class MainWindow(QMainWindow):
         self.canvas.draw()
         self.statusBar().showMessage(f"STOCSY driver {self.driver_peak:.4f} ppm  |  Save data to use it in NMRMultiDB")
 
+    # ---------------- PEAK PICKING OF THE STOCSY TRACE ----------------
+    def reset_trace_peaks(self):
+        self.peaks_trace = None
+        self.trace_markers = []
+
+    def read_value(self, box, default, low, high, name):
+        """Number in a box: empty -> default (written in the box); outside [low, high] -> None."""
+        text = box.text().strip().replace(",", ".")
+        if not text:
+            box.setText(f"{default:g}")
+            return float(default)
+        try:
+            value = float(text)
+        except ValueError:
+            QMessageBox.critical(self, "Error", f"{name} must be a number")
+            return None
+        if not low <= value <= high:
+            QMessageBox.warning(self, "Warning", f"{name} must be between {low:g} and {high:g}")
+            return None
+        return value
+
+    def peak_picking_trace(self):
+        """Peaks of the STOCSY trace: height above Cov. thr (% of the trace maximum) and
+        correlation above Corr. thr. Green circles; the list goes to the public databases."""
+        if self.stocsy_y is None:
+            QMessageBox.warning(self, "Warning", "Choose a Driver peak first (STOCSY trace)")
+            return
+        cov_pct = self.read_value(self.trace_cov, DEFAULT_TRACE_COV, 0, 100, "Cov. thr (%)")
+        r_min = self.read_value(self.trace_corr, DEFAULT_TRACE_CORR, 0, 1, "Corr. thr")
+        if cov_pct is None or r_min is None:
+            return
+
+        y = self.stocsy_y
+        idx, _ = find_peaks(y, height=np.nanmax(y) * cov_pct / 100)
+        idx = idx[self.corr_r[idx] >= r_min]
+        idx = idx[np.argsort(self.f2[idx])[::-1]]            # high to low ppm
+        self.peaks_trace = self.f2[idx]
+
+        for marker in self.trace_markers:
+            marker.remove()
+        self.trace_markers = self.canvas.ax.plot(
+            self.f2[idx], y[idx], "o", markersize=9, markerfacecolor="none",
+            markeredgecolor=TRACE_PEAK_COLOR, markeredgewidth=2)
+        for marker in self.trace_markers:
+            marker.set_visible(self.check_stocsy.isChecked())
+        self.canvas.draw()
+
+        self.statusBar().showMessage(
+            f"STOCSY trace: {len(idx)} peaks (cov > {cov_pct:g} % of max, r > {r_min:g})"
+            + ("  |  choose a Public database to search them" if len(idx) else ""))
+        if len(idx) == 0:
+            QMessageBox.information(self, "Peak picking", "No peaks found: try lower thresholds")
+
+    def open_public_database(self):
+        """Copy the picked peaks (ppm, 3 decimals, one per line) and open the search page."""
+        name = self.db_c.currentText()
+        if self.peaks_trace is None or len(self.peaks_trace) == 0:
+            QMessageBox.information(self, "Public database", "Peak picking was not executed")
+            return
+        QApplication.clipboard().setText("\n".join(f"{p:.3f}" for p in self.peaks_trace))
+        QDesktopServices.openUrl(QUrl(PUBLIC_DATABASES[name]))
+        self.statusBar().showMessage(
+            f"{len(self.peaks_trace)} peaks copied: paste them (Ctrl+V) in the {name} peak list")
+
     # ----------------OTHER APPS-----------------------
     def open_app(self, file_name, folders, label):
         """Open another app (.py) in its own window. It is looked for next to this file and
@@ -779,6 +885,8 @@ class MainWindow(QMainWindow):
     def toggle_stocsy(self):
         if self.lc is not None:
             self.lc.set_visible(self.check_stocsy.isChecked())
+            for marker in self.trace_markers:            # green circles go with the trace
+                marker.set_visible(self.check_stocsy.isChecked())
             self.canvas.draw()
 
     #------------------TOGGLE DIVER-----------------
